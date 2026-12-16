@@ -6,5 +6,5 @@ PortaPack/Mayhem, and nodes from MeshCore and Meshtastic radios, and uploads
 them to WiGLE, WDGWars and Wardrift.
 """
 
-__version__ = "0.7.1"
+__version__ = "0.7.2"
 APP_NAME = "Wardrive Uploader"
