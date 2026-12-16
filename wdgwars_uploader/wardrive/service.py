@@ -8,13 +8,13 @@ noticeably stronger, which is what WiGLE uses to place it.
 
 Rows go to a log on disk per run (one JSON object per line, in time order).
 Each upload target keeps its own position in each log, so a failed upload is
-retried from where it stopped and one target never holds back another:
+retried from where it stopped and one target never holds back another.
 
-* WiGLE gets every row.
-* Wardrift gets every row from the last 72 hours, in time order (it rebuilds
-  the drive from row order).
-* WDGWars gets the latest row per network from the last 72 hours, and skips a
-  network it was sent within the hour.
+Every site gets every row, run by run in time order (Wardrift rebuilds the drive
+from row order), and does its own deduplication. Everything waiting goes out
+together, in as few files as the size limits allow, because WDGWars refuses a
+second file within about a minute of the last one. When a site says to wait,
+the upload waits and sends again.
 """
 
 from __future__ import annotations
@@ -25,6 +25,7 @@ import io
 import json
 import logging
 import math
+import re
 import platform
 import threading
 import time
@@ -44,8 +45,9 @@ log = logging.getLogger("wdgwars.wardrive")
 
 SCAN_EVERY = 4.0
 FIX_MATCH_S = 1.5        # how close in time a fix must be to the sighting
-RECENT_S = 72 * 3600     # WDGWars and Wardrift only take recent rows
-WDGW_RESEND_S = 3600
+COOLDOWN_TRIES = 3        # waits on a site's "wait N s" per upload
+COOLDOWN_MAX_S = 180
+_sleep = time.sleep
 TARGETS = ("wigle", "wdgwars", "wardrift")
 CSV_COLUMNS = ("MAC,SSID,AuthMode,FirstSeen,Channel,Frequency,RSSI,CurrentLatitude,"
                "CurrentLongitude,AltitudeMeters,AccuracyMeters,RCOIs,MfgrId,Type")
@@ -106,6 +108,14 @@ def csv_row(r: dict[str, Any]) -> str:
         str(r["rssi"]), _num(r["lat"]), _num(r["lon"]), _num(r.get("alt")), _num(r.get("acc")),
         "", "" if not r.get("mfgr") else str(r["mfgr"]), r["type"],
     ])
+
+
+def cooldown_s(msg: str) -> int | None:
+    """Seconds to wait when a site's reply is a "wait N s" cooldown, else None."""
+    m = re.search(r"wait\s+(\d+)\s*s", msg or "", re.I)
+    if not m or "cooldown" not in msg.lower() and "too many" not in msg.lower() and "rate" not in msg.lower():
+        return None
+    return min(int(m.group(1)) + 2, COOLDOWN_MAX_S)
 
 
 def csv_header(label: str) -> str:
@@ -190,16 +200,14 @@ class Wardriver:
             data = json.loads((self.dir / "index.json").read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 data.setdefault("runs", {})
-                data.setdefault("wdgw_sent", {})
+                data.pop("wdgw_sent", None)   # older builds' per-network resend record
                 return data
         except (OSError, ValueError):
             pass
-        return {"runs": {}, "wdgw_sent": {}}
+        return {"runs": {}}
 
     def _save_index(self) -> None:
         with self._lock:
-            cutoff = time.time() - WDGW_RESEND_S
-            self.index["wdgw_sent"] = {k: v for k, v in self.index["wdgw_sent"].items() if v >= cutoff}
             payload = json.dumps(self.index)
         tmp = self.dir / "index.json.tmp"
         try:
@@ -594,54 +602,57 @@ class Wardriver:
         self._save_index()
 
     def upload(self, target: str, label: str, send: Callable[[bytes, str], tuple[bool, str]]) -> str:
-        """Send what ``target`` has not received yet. ``send(gzipped_csv, file_name)``
-        returns (ok, message). Returns a one-line summary."""
+        """Send every row ``target`` has not received yet: all waiting runs together, in
+        as few files as the size limits allow. ``send(gzipped_csv, file_name)`` returns
+        (ok, message). Returns a one-line summary."""
         with self._lock:
             runs = sorted((r, dict(m)) for r, m in self.index["runs"].items()
                           if m.get(target, 0) < m.get("rows", 0))
         if not runs:
             return "nothing new"
-        sent = 0
-        notes = []
+        rows: list[dict[str, Any]] = []
+        ends: list[tuple[int, str, int]] = []   # (rows sent once this run is done, run, its line count)
         for run, meta in runs:
             start = meta.get(target, 0)
-            rows = self._read(run, start)
-            end = start + len(rows)
-            good = [r for r in rows if r.get("mac")]
-            if target != "wigle":
-                good = [r for r in good if r["t"] >= time.time() - RECENT_S]
-            if target == "wdgwars":
-                latest: dict[str, dict[str, Any]] = {}
-                for r in good:
-                    latest[r["mac"]] = r
-                with self._lock:
-                    recent = dict(self.index["wdgw_sent"])
-                cutoff = time.time() - WDGW_RESEND_S
-                good = sorted((r for r in latest.values() if recent.get(r["mac"], 0) < cutoff),
-                              key=lambda r: r["t"])
-            ok_all = True
-            caps = (WARDRIFT_MAX_BYTES, WARDRIFT_MAX_ROWS) if target == "wardrift" else (MAX_FILE_BYTES, MAX_FILE_ROWS)
-            for part, raw in _chunks(good, csv_header(label), *caps):
-                buf = io.BytesIO()
-                with gzip.GzipFile(fileobj=buf, mode="wb", filename="wardrive.csv") as gz:
-                    gz.write(raw)
-                name = time.strftime(f"WardriveUploader-{device_label(label)}-%Y%m%d-%H%M%S.csv.gz")
+            got = self._read(run, start)
+            rows.extend(r for r in got if r.get("mac"))
+            ends.append((len(rows), run, start + len(got)))
+        done = 0
+
+        def settle(sent: int) -> None:
+            nonlocal done
+            while done < len(ends) and ends[done][0] <= sent:
+                self._advance(ends[done][1], target, ends[done][2])
+                done += 1
+
+        if not rows:
+            settle(0)
+            return "nothing new"
+        sent = 0
+        notes: list[str] = []
+        waits = 0
+        caps = (WARDRIFT_MAX_BYTES, WARDRIFT_MAX_ROWS) if target == "wardrift" else (MAX_FILE_BYTES, MAX_FILE_ROWS)
+        for i, (part, raw) in enumerate(_chunks(rows, csv_header(label), *caps)):
+            buf = io.BytesIO()
+            with gzip.GzipFile(fileobj=buf, mode="wb", filename="wardrive.csv") as gz:
+                gz.write(raw)
+            while True:
+                name = time.strftime(f"WardriveUploader-{device_label(label)}-%Y%m%d-%H%M%S"
+                                     + (f"-{i + 1}" if i else "") + ".csv.gz")
                 ok, msg = send(buf.getvalue(), name)
-                if not ok:
-                    ok_all = False
-                    notes.append(msg)
+                wait = None if ok else cooldown_s(msg)
+                if ok or wait is None or waits >= COOLDOWN_TRIES:
                     break
-                sent += len(part)
-                notes.append(msg)
-                if target == "wdgwars":
-                    now = time.time()
-                    with self._lock:
-                        for r in part:
-                            self.index["wdgw_sent"][r["mac"]] = now
-            if not ok_all:
-                self.last_upload[target] = notes[-1] if notes else "failed"
-                return f"{sent} rows sent, then failed: {notes[-1] if notes else ''}"
-            self._advance(run, target, end)
+                waits += 1
+                log.info("wardrive upload to %s: %s; waiting %ds", target, msg, wait)
+                _sleep(wait)
+            notes.append(msg)
+            if not ok:
+                self.last_upload[target] = msg or "failed"
+                return f"{sent} rows sent, then failed: {msg}"
+            sent += len(part)
+            settle(sent)
+        settle(sent)
         summary = f"{sent} rows sent" + (f" ({notes[-1]})" if notes and notes[-1] else "")
         self.last_upload[target] = summary
         return summary
