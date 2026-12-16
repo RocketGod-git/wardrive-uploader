@@ -201,6 +201,10 @@ class _Handler(BaseHTTPRequestHandler):
                 self._send_json(self.app.updater.check())
             elif path == "/api/update/install":
                 self._send_json(self.app.updater.install())
+            elif path == "/api/boards/update":
+                ids = body.get("ids")
+                ids = [str(x) for x in ids] if isinstance(ids, list) else None
+                self._send_json(self.app.core.wardriver.boards.request_update(ids))
             elif path == "/api/wardrift/sign-in":
                 self._send_json(self.app.wardrift_sign_in(body.get("username") or "",
                                                           body.get("password") or ""))

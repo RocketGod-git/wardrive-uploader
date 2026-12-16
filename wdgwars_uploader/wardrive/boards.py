@@ -32,7 +32,9 @@ from typing import Any, Callable
 from . import biscuit as BISC
 from . import ble as BLE
 from . import esp_proto as P
+from ..config import config_dir
 from .capture import Hit
+from .fwupdate import RECHECK_ON_LINK_S, Firmware
 from .gps import Fix
 from .sdimport import RemoteFile, SdImport
 
@@ -62,6 +64,19 @@ FLIPPER = (0x0483, 0x5740)
 NATIVE_USB = {(0x303A, 0x1001)}
 
 CONNECTING, LINKED, STREAMING, OFFLINE = "connecting", "linked", "streaming", "offline"
+
+# Firmware updates over Bluetooth (the same flow and limits as Wardrive Go).
+OTA_TRIES = 3
+OTA_STALL_S = 20.0        # no ack for this long (longer with many boards linked): abort and try again
+OTA_BACK_S = 90.0         # a restarted board must link again, on the new version, within this
+OTA_DRAIN_S = 2.0         # after `stop`, before `ota begin`
+OTA_LINK_WAIT_S = 120.0   # a queued board that isn't linked fails after this
+OTA_KEEP_S = 600.0        # a finished update stays on the board's card this long
+OTA_NO_RETRY = ("no_update_slot", "bad_size")
+OTA_WHY = {"no_update_slot": "it needs one USB flash before it can update over Bluetooth",
+           "bad_size": "the image is too big for this board", "busy": "the board is busy",
+           "no_memory": "the board ran out of memory", "invalid_image": "the board rejected the image",
+           "short_image": "part of the image didn't arrive", "aborted": "aborted"}
 
 
 def _now() -> float:
@@ -104,6 +119,7 @@ class BoardInfo:
     gps_at: float = 0.0
     reset: str | None = None
     boots: int | None = None
+    ota_capable: bool = False   # WD:CAPS ota=1
 
     @property
     def dual_band(self) -> bool:
@@ -122,6 +138,34 @@ class BoardInfo:
         return bool(self.supported)
 
 
+@dataclass
+class OtaJob:
+    """One board's firmware update, kept by board key across its restart."""
+    key: str
+    name: str
+    target: str
+    state: str = "queued"     # queued, downloading, sending, restarting, done, failed
+    msg: str = "waiting its turn"
+    pct: int = 0
+    tries: int = 0
+    queued_at: float = field(default_factory=lambda: _now())
+    since: float = 0.0
+    progress_at: float = 0.0
+    ended_at: float = 0.0
+    sid: str | None = None
+    image: bytes | None = None
+    size: int = 0
+    sent: int = 0
+    acked: int = 0
+    window: int = 12 * 1024
+    t0: float = 0.0
+    ended: bool = False
+    held: bool = False
+    pumping: bool = False
+    wake: Any = None
+    last_log_pct: int = -10
+
+
 class _Listener:
     def on_connected(self, t) -> None: ...
     def on_ready(self, t) -> None: ...
@@ -130,6 +174,7 @@ class _Listener:
 
 
 class _NoLink:
+    ota = None
     """The place-holder link of a board that dropped: its tile shows while it is
     away, and its next advert links it again."""
     kind = "BLE"
@@ -165,6 +210,7 @@ class BleLink:
         self._writing = False
         self._cid = 1
         self._fast = None   # Windows' throughput-optimized link request while an SD copy runs
+        self.ota = None     # the firmware-image characteristic (boards that can update over Bluetooth)
 
     def open(self, listener: _Listener) -> None:
         self.listener = listener
@@ -213,6 +259,7 @@ class BleLink:
                 return
             self.rx = svc.get_characteristic(P.RX)
             tx = svc.get_characteristic(P.TX)
+            self.ota = svc.get_characteristic(P.OTA)
             if self.rx is None or tx is None:
                 self._fail("RX/TX characteristic missing")
                 return
@@ -265,6 +312,13 @@ class BleLink:
         finally:
             self._writing = False
 
+    def ota_chunk(self) -> int:
+        mtu = int(getattr(self.client, "mtu_size", 23) or 23)
+        return max(20, min(512, mtu - 3))
+
+    async def write_ota(self, data: bytes) -> None:
+        await self.client.write_gatt_char(self.ota, data, response=False)
+
     def resubscribe(self) -> None:
         async def again() -> None:
             try:
@@ -301,6 +355,8 @@ class UsbLink:
     Its reader thread writes the queued commands to the port."""
     kind = "USB"
     framed = False
+
+    ota = None   # updates go over Bluetooth, as in Wardrive Go
 
     def __init__(self, bridge: "BoardBridge", bid: str, name: str) -> None:
         self.bridge = bridge
@@ -776,6 +832,12 @@ class BoardBridge(_Listener):
         self.sd_taken: dict[str, int] = {}     # board key -> offline runs imported since the app started
         # Other devices (Biscuit, Marauder, GhostESP, Flipper), keyed by their hardware id.
         self._others: dict[str, dict[str, Any]] = {}
+        # Firmware updates: the latest version, and one job per board key being updated (one at a time).
+        self.fw = Firmware(config_dir() / "wardriveesp_fw")
+        self.ota_jobs: dict[str, OtaJob] = {}
+        self.ota_active: str | None = None
+        self.fw_noticed: set[str] = set()
+        self._fw_checking = False
 
     # ---- lifecycle (any thread) -------------------------------------------
     def start(self) -> None:
@@ -1079,6 +1141,7 @@ class BoardBridge(_Listener):
         s = self.sessions.pop(sid, None)
         if s is None:
             return
+        self._ota_dropped(sid)
         if s.sd_src is not None:
             s.sd_src.linked = False
         if note:
@@ -1247,6 +1310,7 @@ class BoardBridge(_Listener):
         if self._tick % 5 == 0 and self.enabled:
             self._drop_stalled()
             self._maintain_fallback()
+        self._ota_tick(now)
         if self._tick % 2 == 0 or self._dirty:
             self._publish()
 
@@ -1626,6 +1690,9 @@ class BoardBridge(_Listener):
     _DATA = ("WD:AP ", "WD:BT ", "WD:STATUS", "WD:CLIENT ", "WD:HS ", "WD:PMKID ", "WD:GPS ")
 
     def _parse_line(self, s: _Session, line: str) -> None:
+        if line.startswith("WD:OTA"):
+            self._ota_line(s, line)
+            return
         # A frame lost from the middle of a line joins it to the next one. A copy's reply is the tail of such a line:
         # hand that part to the copy, so only the damaged line before it is asked again.
         j = line.rfind("WD:SD data ")
@@ -1755,6 +1822,7 @@ class BoardBridge(_Listener):
             i.partner = P.is_partner_board(kv)
             i.board_name = (P.partner_name(kv) if i.partner else None) or                 (kv.get("board_name") or "").replace("_", " ").strip() or None
             i.has_battery = kv.get("batt") == "1"
+            i.ota_capable = kv.get("ota") == "1"
             s.sd_card = kv.get("sd") == "1"
             try:
                 i.sd_free_mb = int(kv["sd_free_mb"]) if s.sd_card else None
@@ -1777,6 +1845,7 @@ class BoardBridge(_Listener):
             if P.board_suffix(i.name):
                 self._announce(s)
             self._introduce(s)
+            self._ota_caps(s)
             self._dirty = True
             if before != (i.supported, i.bt_capable, i.cap_capable, i.bands):
                 self._schedule_plan()
@@ -1803,7 +1872,7 @@ class BoardBridge(_Listener):
         """A board linked with offline runs on its card: list them, copy each one and
         import it as its own run for the next upload, then let the board delete it. Runs
         on its own thread while the scan keeps streaming; one device copies at a time."""
-        if s.sd_src is not None or not s.ready or self.sd is None:
+        if s.sd_src is not None or not s.ready or self.sd is None or self._ota_on(s):
             return
         sid, sd = s.t.id, self.sd
 
@@ -2029,6 +2098,310 @@ class BoardBridge(_Listener):
     def fresh_bt(self, max_age: float) -> list[dict[str, Any]]:
         return self._fresh(self._bts, max_age)
 
+    # ---- firmware updates (over Bluetooth, the way Wardrive Go does them) ------
+    def request_update(self, ids: list[str] | None) -> dict[str, Any]:
+        """Update these boards ("esp:<key>"), or every linked board that is behind. Any thread."""
+        want = {x[4:] if x.startswith("esp:") else x for x in ids} if ids else None
+        out = {"n": 0}
+        done = threading.Event()
+
+        def run() -> None:
+            try:
+                out["n"] = self._ota_queue(want)
+            finally:
+                done.set()
+        self.post(run)
+        done.wait(5)
+        n = out["n"]
+        return {"ok": n > 0, "queued": n, "latest": self.fw.latest,
+                "error": "" if n else "no board here can update over Bluetooth right now"}
+
+    def _updatable(self, s: _Session) -> str | None:
+        """None: up to date (or not ours to update). "": can update over Bluetooth now. "usb": on USB, updates
+        over Bluetooth once unplugged. "flash": needs one USB flash first (no update slot, or too old)."""
+        i, latest = s.info, self.fw.latest
+        if not latest or not i.fw or i.partner or i.foreign or not P.is_older(i.fw, latest):
+            return None
+        if s.t.kind == "USB":
+            return "usb"
+        if not i.ota_capable or getattr(s.t, "ota", None) is None or not i.chip:
+            return "flash"
+        return ""
+
+    def _ota_on(self, s: _Session) -> bool:
+        j = self.ota_jobs.get(s.info.key)
+        return j is not None and j.state in ("downloading", "sending", "restarting")
+
+    def _by_key(self, key: str) -> _Session | None:
+        for z in self.sessions.values():
+            if z.info.key == key and z.info.phase != OFFLINE:
+                return z
+        return None
+
+    def _ota_view(self, key: str) -> dict[str, Any] | None:
+        j = self.ota_jobs.get(key)
+        if j is None:
+            return None
+        rate = int((j.acked / 1024) / max(0.1, _now() - j.t0)) if j.state == "sending" and j.t0 and j.acked else 0
+        return {"state": j.state, "pct": j.pct, "msg": j.msg, "target": j.target, "kbps": rate}
+
+    def _fw_check(self) -> None:
+        if self._fw_checking:
+            return
+        self._fw_checking = True
+
+        def run() -> None:
+            try:
+                self.fw.check()
+            finally:
+                self._fw_checking = False
+                self.post(self._fw_notice)
+        threading.Thread(target=run, name="wardriveesp-fw", daemon=True).start()
+
+    def _fw_notice(self) -> None:
+        """One activity line per board per release, like Wardrive Go's one popup."""
+        latest = self.fw.latest
+        if not latest:
+            return
+        for s in self.sessions.values():
+            why = self._updatable(s) if s.ready else None
+            if why is None or f"{s.info.key}@{latest}" in self.fw_noticed:
+                continue
+            self.fw_noticed.add(f"{s.info.key}@{latest}")
+            how = {"": "Update it from its card under Boards.", "usb": "Unplug its USB cable and it can update over Bluetooth.",
+                   "flash": "It needs one USB flash before it can update over Bluetooth."}[why]
+            self.on_event(f"{s.info.name} runs WardriveESP {s.info.fw}; {latest} is out. {how}")
+        self._dirty = True
+
+    def _ota_caps(self, s: _Session) -> None:
+        j = self.ota_jobs.get(s.info.key)
+        if j is not None and j.state == "restarting" and s.info.fw:
+            if P.is_older(s.info.fw, j.target):
+                self._ota_end(j, "failed", f"came back on {s.info.fw}, not {j.target}")
+            else:
+                self._ota_end(j, "done", f"on {s.info.fw}")
+        if self.fw.due(RECHECK_ON_LINK_S):
+            self._fw_check()
+        else:
+            self._fw_notice()
+
+    def _ota_queue(self, want: set[str] | None) -> int:
+        n = 0
+        for s in list(self.sessions.values()):
+            k = s.info.key
+            if (want is not None and k not in want) or not s.ready or self._updatable(s) != "":
+                continue
+            j = self.ota_jobs.get(k)
+            if j is not None and j.state in ("queued", "downloading", "sending", "restarting"):
+                continue
+            self.ota_jobs[k] = OtaJob(k, s.info.name, self.fw.latest or "")
+            n += 1
+        if n:
+            self._dirty = True
+            self._ota_next()
+        return n
+
+    def _ota_next(self) -> None:
+        if self.ota_active is not None or self.loop is None:
+            return
+        for k, j in list(self.ota_jobs.items()):
+            if j.state != "queued":
+                continue
+            s = self._by_key(k)
+            if s is None or not s.ready or s.sd_src is not None:
+                continue   # not linked yet, or copying its SD card: its turn comes later
+            self.ota_active = k
+            j.state, j.msg, j.since = "downloading", "getting the firmware", _now()
+            j.tries += 1
+            chip, target = s.info.chip or "", j.target
+
+            def get(j: OtaJob = j, chip: str = chip, target: str = target) -> None:
+                try:
+                    img, err = self.fw.image(chip, target), ""
+                except Exception as e:  # noqa: BLE001 - offline, site down, bad file
+                    img, err = None, str(e)[:100] or type(e).__name__
+                self.post(lambda: self._ota_begin(j, img, err))
+            threading.Thread(target=get, name="wardriveesp-fw-get", daemon=True).start()
+            self._dirty = True
+            return
+
+    def _ota_begin(self, j: OtaJob, img: bytes | None, err: str) -> None:
+        if self.ota_jobs.get(j.key) is not j or j.state != "downloading":
+            return
+        if img is None:
+            self._ota_fail(j, f"couldn't get the firmware ({err})", retry=False)
+            return
+        s = self._by_key(j.key)
+        if s is None or not s.ready or self._updatable(s) != "":
+            self._ota_fail(j, "the board isn't linked over Bluetooth", retry=True)
+            return
+        j.image, j.size, j.sent, j.acked, j.window = img, len(img), 0, 0, 12 * 1024
+        j.sid, j.state, j.msg, j.pct, j.ended, j.t0 = s.t.id, "sending", "stopping its scan", 0, False, 0.0
+        j.progress_at, j.last_log_pct = _now(), -10
+        j.wake = asyncio.Event()
+        # Out of the channel plan and quiet for the update, the same hold an SD copy uses.
+        j.held = True
+        s.sd_hold = True
+        self._send(s, "stop")
+        s.sent_plan = None
+        s.info.share = []
+        self._log(f"{s.info.name}: updating to WardriveESP {j.target} ({j.size // 1024} KB over Bluetooth)")
+        self._schedule_plan(0)
+        self.loop.call_later(OTA_DRAIN_S, lambda: self._ota_send_begin(j))
+
+    def _ota_send_begin(self, j: OtaJob) -> None:
+        s = self.sessions.get(j.sid or "")
+        if j.state != "sending" or s is None or not s.ready:
+            return
+        j.msg, j.progress_at = "waiting for the board", _now()
+        self._send(s, f"ota begin {j.size}")
+
+    def _ota_line(self, s: _Session, line: str) -> None:
+        log.info("WardriveESP: [%s] %s", s.info.tag, line[:120])
+        j = self.ota_jobs.get(s.info.key)
+        if j is None or j.sid != s.t.id or j.state != "sending":
+            return
+        kv = P.key_values(line, "WD:OTA")
+        rest = line[len("WD:OTA"):].strip()
+        now = _now()
+        if "error" in kv:
+            err = kv["error"]
+            self._ota_fail(j, OTA_WHY.get(err, err.replace("_", " ")), retry=err not in OTA_NO_RETRY, abort=False)
+        elif rest.startswith("ready"):
+            try:
+                w = int(kv.get("window") or 0)
+            except ValueError:
+                w = 0
+            if w > 0:
+                j.window = w
+            j.msg, j.progress_at, j.t0 = "sending", now, now
+            self._ota_pump(j, s)
+        elif "ack" in kv:
+            try:
+                n = int(kv["ack"])
+            except ValueError:
+                return
+            if n > j.acked:
+                j.acked, j.progress_at = n, now
+                j.pct = min(99, n * 100 // max(1, j.size))
+                if j.pct >= j.last_log_pct + 10:
+                    j.last_log_pct = j.pct - j.pct % 10
+                    log.info("WardriveESP: %s update %d%% (%d KB/s)", j.name, j.pct,
+                             int((n / 1024) / max(0.1, now - j.t0)))
+                self._dirty = True
+            if j.wake is not None:
+                j.wake.set()
+            if j.acked >= j.size and not j.ended:
+                j.ended, j.msg = True, "checking the image"
+                self._send(s, "ota end")
+        elif rest.startswith("done"):
+            j.state, j.msg, j.pct, j.since = "restarting", "installed, restarting", 100, now
+            j.image = None
+            self._log(f"{s.info.name}: WardriveESP {j.target} installed, restarting")
+            sid = s.t.id
+
+            def close() -> None:
+                if self.sessions.get(sid) is s:
+                    s.t.close()
+                    self._drop(sid, "restarting on the new firmware", keep_offline=True)
+            self.loop.call_later(1.5, close)
+            self._dirty = True
+
+    def _ota_pump(self, j: OtaJob, s: _Session) -> None:
+        if j.pumping:
+            if j.wake is not None:
+                j.wake.set()
+            return
+        j.pumping = True
+        self.loop.create_task(self._ota_pump_run(j, s))
+
+    async def _ota_pump_run(self, j: OtaJob, s: _Session) -> None:
+        """Image bytes in order, one write at a time, never more than the board's window unacked."""
+        try:
+            chunk = s.t.ota_chunk()
+            while j.state == "sending" and j.sent < j.size and self.sessions.get(j.sid or "") is s:
+                room = j.window - (j.sent - j.acked)
+                if room <= 0:
+                    j.wake.clear()
+                    try:
+                        await asyncio.wait_for(j.wake.wait(), 1.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    continue
+                n = min(chunk, room, j.size - j.sent)
+                await s.t.write_ota(j.image[j.sent:j.sent + n])
+                j.sent += n
+        except Exception as e:  # noqa: BLE001 - the link went, or the write was refused
+            if j.state == "sending":
+                self._ota_fail(j, f"write failed ({str(e)[:60] or type(e).__name__})", retry=True)
+        finally:
+            j.pumping = False
+
+    def _ota_release(self, j: OtaJob) -> None:
+        """Back to scanning after a failed or cancelled update."""
+        if not j.held:
+            return
+        j.held = False
+        s = self.sessions.get(j.sid or "")
+        if s is not None and s.sd_hold and s.sd_src is None:
+            s.sd_hold = False
+            if s.ready:
+                self._restart_stream(s)
+
+    def _ota_fail(self, j: OtaJob, why: str, retry: bool, abort: bool = True) -> None:
+        s = self.sessions.get(j.sid or "")
+        if abort and s is not None and s.ready and j.state == "sending":
+            self._send(s, "ota abort")
+        self._ota_release(j)
+        if retry and j.tries < OTA_TRIES:
+            j.state, j.msg, j.queued_at = "queued", f"{why}; trying again", _now()
+            self._log(f"{j.name}: update interrupted ({why}), trying again")
+            if self.ota_active == j.key:
+                self.ota_active = None
+            self._dirty = True
+            if self.loop is not None:
+                self.loop.call_later(3.0, self._ota_next)
+            return
+        self._ota_end(j, "failed", why)
+
+    def _ota_end(self, j: OtaJob, state: str, msg: str) -> None:
+        j.state, j.msg, j.ended_at, j.image = state, msg, _now(), None
+        if state == "done":
+            self.on_event(f"{j.name} updated to WardriveESP {j.target}")
+        else:
+            self.on_event(f"{j.name}: firmware update failed ({msg})")
+        self._log(f"{j.name}: update {'done' if state == 'done' else 'failed'}: {msg}")
+        if self.ota_active == j.key:
+            self.ota_active = None
+        self._dirty = True
+        if self.loop is not None:
+            self.loop.call_later(3.0, self._ota_next)
+
+    def _ota_dropped(self, sid: str) -> None:
+        for j in list(self.ota_jobs.values()):
+            if j.sid == sid and j.state in ("sending", "downloading"):
+                j.held = False   # the session is gone; a new link starts scanning on its own
+                self._ota_fail(j, "the Bluetooth link dropped", retry=True, abort=False)
+
+    def _ota_tick(self, now: float) -> None:
+        if self.fw.due() and self.sessions:
+            self._fw_check()
+        if not self.ota_jobs:
+            return
+        linked = sum(1 for z in self.sessions.values() if z.info.phase in (LINKED, STREAMING))
+        for k, j in list(self.ota_jobs.items()):
+            if j.state == "sending" and now - j.progress_at > max(OTA_STALL_S, 2.0 * linked):
+                self._ota_fail(j, "the board stopped answering", retry=True)
+            elif j.state == "restarting" and now - j.since > OTA_BACK_S:
+                self._ota_end(j, "failed", "it didn't link again after restarting")
+            elif j.state == "queued" and self._by_key(k) is None and now - j.queued_at > OTA_LINK_WAIT_S:
+                self._ota_end(j, "failed", "the board isn't linked")
+            elif j.state in ("done", "failed") and now - j.ended_at > OTA_KEEP_S:
+                del self.ota_jobs[k]
+                self._dirty = True
+        if self.ota_active is None and any(j.state == "queued" for j in self.ota_jobs.values()):
+            self._ota_next()
+
     # ---- dashboard ---------------------------------------------------------
     def _publish(self) -> None:
         self._dirty = False
@@ -2060,6 +2433,7 @@ class BoardBridge(_Listener):
                 "sd_busy": s.sd_src is not None,
                 "gps_fix": bool(i.gps_at and now - i.gps_at < 10), "gps_sats": i.gps_sats,
                 "partner": i.partner, "bands": i.bands, "coproc_mode": i.coproc_mode,
+                "fw_latest": self.fw.latest, "fw_update": self._updatable(s), "ota": self._ota_view(i.key),
             })
         out.sort(key=lambda b: b["name"])
         here = {P.board_suffix(b["name"]) for b in out}
@@ -2095,7 +2469,8 @@ class BoardBridge(_Listener):
             others.sort(key=lambda d: d.get("name", ""))
             return {"enabled": self.enabled, "boards": list(self._published), "elsewhere": list(self._nearby),
                     "region": self.region.name, "others": others, "nearby": list(self._seen),
-                    "sd": self.sd.status() if self.sd else None}
+                    "sd": self.sd.status() if self.sd else None, "fw_latest": self.fw.latest,
+                    "updating": self.ota_active is not None}
 
 
 class UsbBoards:

@@ -167,6 +167,14 @@ h1{font-size:20px;letter-spacing:3px;margin:0;font-weight:700;
 .bheld b{color:#fff}
 .bheld.free{border-color:rgba(37,244,167,.35);background:linear-gradient(90deg,rgba(37,244,167,.10),transparent);color:#c9ffe9}
 .bhero{display:flex;gap:8px;margin-bottom:10px}
+.bfw{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0 10px;padding:8px 10px;border-radius:8px;font-size:12px;
+  border:1px solid rgba(255,184,0,.4);background:linear-gradient(90deg,rgba(255,184,0,.12),transparent);color:#ffe7a8}
+.bfw b{color:#fff}.bfw.ok{border-color:rgba(37,244,167,.35);background:linear-gradient(90deg,rgba(37,244,167,.10),transparent);color:#c9ffe9}
+.bfw.bad{border-color:rgba(255,77,94,.45);background:linear-gradient(90deg,rgba(255,77,94,.12),transparent);color:#ffd0d5}
+.bfw .bar{flex:1;min-width:80px;height:6px;border-radius:4px;background:#0f1a24;overflow:hidden}
+.bfw .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--amber),var(--green))}
+.bfw .btn{padding:4px 10px;font-size:11px;margin-left:auto}
+.fhead .btn.fwall{padding:6px 12px;font-size:11px;white-space:nowrap}
 .bhero .h{flex:1;min-width:0;border-radius:9px;background:#0a121b;border:1px solid #111d29;padding:8px 10px}
 .bhero .h b{display:block;font-size:24px;line-height:1.05;color:var(--acc);font-variant-numeric:tabular-nums;text-shadow:0 0 14px color-mix(in srgb,var(--acc) 35%,transparent)}
 .bhero .h span{display:block;font-size:9px;letter-spacing:1px;text-transform:uppercase;color:var(--muted);white-space:nowrap}
@@ -975,6 +983,21 @@ function devCard(o){
     +(o.meta&&!o.off?`<div class="meta">${o.meta}</div>`:'')
     +(o.sdPct!=null?`<div class="sdp" title="Bringing in its SD card runs"><i style="width:${o.sdPct}%"></i></div>`:'')+'</div>';
 }
+/** A board's firmware update: what it is doing, or the button that starts it (Wardrive Go's flow, over Bluetooth). */
+function fwBanner(b){
+  const o=b.ota;
+  if(o){
+    if(o.state==='done') return `<div class="bfw ok">✓ Updated to <b>${escHtml(o.target)}</b></div>`;
+    if(o.state==='failed') return `<div class="bfw bad">✗ Update to ${escHtml(o.target)} failed · ${escHtml(o.msg)}`
+      +(b.fw_update===''?`<button class="btn" data-fwup="${escHtml(b.id)}">Try again</button>`:'')+`</div>`;
+    const words={queued:'waiting its turn',downloading:'getting the firmware',restarting:'installed, restarting'}[o.state]||o.msg;
+    return `<div class="bfw">⬆ <b>${escHtml(o.target)}</b> · ${escHtml(o.state==='sending'?o.msg:words)}`
+      +(o.state==='sending'?`<span class="bar"><i style="width:${o.pct}%"></i></span>${o.pct}%${o.kbps?` · ${o.kbps} KB/s`:''}`:'')+`</div>`;
+  }
+  if(b.fw_update==null||!b.fw_latest) return '';
+  if(b.fw_update==='') return `<div class="bfw">⬆ WardriveESP <b>${escHtml(b.fw_latest)}</b> is out<button class="btn" data-fwup="${escHtml(b.id)}">Update</button></div>`;
+  return `<div class="bfw">⬆ <b>${escHtml(b.fw_latest)}</b> is out · ${b.fw_update==='usb'?'unplug USB and it updates over Bluetooth':'needs one USB flash first'}</div>`;
+}
 function boardCard(b,off,sd){
   const streaming=b.phase==='streaming', isOff=off.has(b.id);
   const piglet=b.partner&&b.board&&b.board.startsWith('Piglet');
@@ -997,10 +1020,12 @@ function boardCard(b,off,sd){
     b.coproc_mode&&b.coproc_mode!=='off'?metaRow('2nd radio',`${fmt(b.coproc)} ${b.coproc_mode==='btc'?'BT':'APs'}`,'acc'):'',
     b.uptime!=null?metaRow('up',fmtAge(b.uptime)):'',
     b.linked_for!=null?metaRow('linked',fmtAge(b.linked_for)):'',
-    metaRow('fw',escHtml(piglet?b.board:(b.fw||'?'))), b.chip?metaRow('chip',chipName(b.chip)):'', resetMeta(b)].join('');
+    metaRow('fw',escHtml(piglet?b.board:(b.fw||'?'))+(b.fw_update!=null&&b.fw_latest?` → ${escHtml(b.fw_latest)}`:''),b.fw_update!=null?'warn':''),
+    b.chip?metaRow('chip',chipName(b.chip)):'', resetMeta(b)].join('');
+  if(b.ota&&!['done','failed'].includes(b.ota.state)) pills.push({t:'updating',cls:'warn'});
   return devCard({id:b.id,acc:accFor(b.board,piglet?'piglet':''),name:b.partner&&b.board?b.board:b.name,sub:b.partner?b.name:(b.board||'WardriveESP'),
     state:streaming&&!b.foreign&&!b.crashing?'':(b.foreign||b.crashing||b.phase==='offline'?'bad':'idle'),
-    off:isOff,sw:true,pills,hero,meta,sdPct:live&&live.total?Math.floor(live.done*100/live.total):null,
+    off:isOff,sw:true,pills,hero,meta,banner:isOff?'':fwBanner(b),sdPct:live&&live.total?Math.floor(live.done*100/live.total):null,
     tip:b.channel_list?'channels '+b.channel_list:''});
 }
 /** A board heard but not linked here: who holds it (like Wardrive Go shows), or free and saving to its card. */
@@ -1042,12 +1067,14 @@ function renderFleet(w,off){
   const inView=boards.reduce((n,b)=>n+(b.role==='Bluetooth'?b.bt:b.aps),0)+bisc.reduce((n,o)=>n+(o.aps||0)+(o.bt||0),0);
   const got=boards.reduce((n,b)=>n+(b.got_aps||0)+(b.got_bt||0),0)+bisc.reduce((n,o)=>n+(o.got_aps||0)+(o.got_bt||0),0);
   const held=away.filter(n=>n.linked).length, free=away.length-held;
+  const behind=boards.filter(b=>b.fw_update===''&&!(b.ota&&!['done','failed'].includes(b.ota.state)));
   const rec=away.filter(n=>!n.linked&&n.scanning).length;
   const status=espOff?`Off · ${away.length?`${away.length} board${away.length===1?'':'s'} nearby${rec?`, ${rec} recording to SD`:''}`:'boards keep their runs on their SD cards'}`
     :`Links every free board over Bluetooth, or USB when plugged in${held?` · ${held} held elsewhere`:''}`;
   let h=`<div class="fleet${espOff?' isoff':''}"><div class="fhead"><div class="ftitle"><b>WardriveESP bridge</b><span>${escHtml(status)}</span></div>`
     +`<div class="fsum"><div class="k c"><b>${fmt(linked)}</b><span>linked here</span></div><div class="k"><b>${fmt(away.length)}</b><span>nearby</span></div>`
     +`<div class="k c"><b>${fmt(inView)}</b><span>in view</span></div><div class="k got"><b>${fmt(got)}</b><span>collected ↑</span></div></div>`
+    +(!espOff&&behind.length>1?`<button class="btn fwall" data-fwup="all" title="${escHtml(behind.map(b=>b.name).join(', '))}">⬆ Update all ${behind.length} to ${escHtml(eb.fw_latest||'')}</button>`:'')
     +`<div class="master" title="Master switch: every WardriveESP board and Biscuit"><div class="ml"><b>MASTER</b><span>${espOff?'off':'on'}</span></div>`
     +`<label class="hwsw"><input type="checkbox" data-hw="esp"${espOff?'':' checked'}><span></span></label></div></div>`;
   if(sd.live){
@@ -2288,6 +2315,18 @@ function hwSwitch(sel, show, on){
 }
 // Every key wpa-sec has cracked for the account (this PC's captures and the phone's).
 document.addEventListener('click',e=>{ if(e.target.closest('.counter[data-keys]')) openKeys(); });
+// Board firmware: one board, or every board that is behind. The board stops scanning while it updates and restarts.
+document.addEventListener('click',async e=>{
+  const b=e.target.closest('[data-fwup]'); if(!b) return;
+  const all=b.dataset.fwup==='all';
+  if(!confirm(`${all?'Update every board that is behind':'Update this board'} over Bluetooth?\n\nIt stops scanning, takes about a minute and restarts. Keep it powered and close by.`)) return;
+  b.disabled=true;
+  try{
+    const r=await api("/api/boards/update","POST",all?{}:{ids:[b.dataset.fwup]});
+    toast(r.ok?`Updating ${r.queued} board${r.queued===1?'':'s'} to ${r.latest}`:(r.error||'Could not start the update'));
+  }catch(err){ toast('Could not start the update'); }
+  poll();
+});
 function openKeys(){
   const w=(window._lastState||{}).wardrive||{}, c=w.captures||{}, keys=c.keys||[], cfg=(window._lastState||{}).config||{};
   const when=c.wpasec_checked?new Date(c.wpasec_checked*1000).toLocaleTimeString():'not yet';

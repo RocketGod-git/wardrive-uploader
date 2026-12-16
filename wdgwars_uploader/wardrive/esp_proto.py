@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 SERVICE = "47686f73-7445-5350-4272-696467655376"
 RX = "0147686f-7374-4553-5042-726964675852"        # host -> board (write)
 TX = "0247686f-7374-4553-5042-726964675854"        # board -> host (notify)
+OTA = "0447686f-7374-4553-5042-72694f544144"       # firmware image bytes (write without response)
 # A linked board advertises this instead of SERVICE, so every host nearby sees
 # who holds it. Never connect to it: the board is taken.
 STATUS = "0547686f-7374-4553-5042-726964675354"
