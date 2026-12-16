@@ -17,7 +17,7 @@ It runs in the tray, finds the hardware you plug in and uses it. No setup per de
 - **Phone GPS with no app.** Click the Phone GPS tile, scan the QR code and the phone streams its location to the PC from its browser. GPS apps that send NMEA work too.
 - **ADS-B** from an [RTL-SDR](https://www.rtl-sdr.com/) or a [HackRF One or Pro](https://greatscottgadgets.com/hackrf/), decoded on the PC by [dump1090](https://github.com/gvanem/Dump1090), which downloads on its own the first time it is needed. A [PortaPack running Mayhem](https://github.com/portapack-mayhem/mayhem-firmware) is switched into HackRF mode automatically. If it will not switch, its own ADS-B log is read over serial instead.
 - **Mesh** from [Meshtastic](https://meshtastic.org/) and [MeshCore](https://meshcore.co.uk/) radios at the same time, over serial or BLE, read from the live packet stream.
-- **Uploads** to every site you add a key for. WiGLE gets every row as WigleWifi CSV, WDGWars gets each network's latest sighting and Wardrift gets the last 72 hours.
+- **Uploads** to every site you add a key for. Every site gets every row as WigleWifi CSV and does its own deduplication.
 - **Accounts and leaderboards** for WiGLE, WDGWars and Wardrift side by side, with your rank, the players around you and your upload history on each.
 - **Updates**: checks for a new release on start and every 6 hours. One click downloads it, verifies the checksum and installs it.
 
