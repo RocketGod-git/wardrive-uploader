@@ -2242,6 +2242,9 @@ class BoardBridge(_Listener):
         # Out of the channel plan and quiet for the update, the same hold an SD copy uses.
         j.held = True
         s.sd_hold = True
+        # Wardrive Go asks for high connection priority and 2M PHY while an image moves; Windows offers the first.
+        if hasattr(s.t, "fast_link"):
+            s.t.fast_link(True)
         self._send(s, "stop")
         s.sent_plan = None
         s.info.share = []
@@ -2302,6 +2305,8 @@ class BoardBridge(_Listener):
 
             def close() -> None:
                 if self.sessions.get(sid) is s:
+                    if hasattr(s.t, "fast_link"):
+                        s.t.fast_link(False)
                     s.t.close()
                     self._drop(sid, "restarting on the new firmware", keep_offline=True)
             self.loop.call_later(1.5, close)
@@ -2319,6 +2324,7 @@ class BoardBridge(_Listener):
         """Image bytes in order, one write at a time, never more than the board's window unacked."""
         try:
             chunk = s.t.ota_chunk()
+            log.info("WardriveESP: %s update: %d-byte writes, window %d", j.name, chunk, j.window)
             while j.state == "sending" and j.sent < j.size and self.sessions.get(j.sid or "") is s:
                 room = j.window - (j.sent - j.acked)
                 if room <= 0:
@@ -2343,6 +2349,8 @@ class BoardBridge(_Listener):
             return
         j.held = False
         s = self.sessions.get(j.sid or "")
+        if s is not None and hasattr(s.t, "fast_link"):
+            s.t.fast_link(False)
         if s is not None and s.sd_hold and s.sd_src is None:
             s.sd_hold = False
             if s.ready:
